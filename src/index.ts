@@ -17,8 +17,10 @@ import {
   ErrorCode,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { execFile, spawn } from "child_process";
-import { promisify } from "util";
+import { randomBytes } from "node:crypto";
+import { editorialTools, editorial } from "./editorial.js";
+import { spawn } from "child_process";
+
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
@@ -29,7 +31,7 @@ import { getSecureTempManager } from "./secure-temp.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const execFileAsync = promisify(execFile);
+
 
 // Initialize security modules
 const auditLogger = getAuditLogger();
@@ -47,15 +49,6 @@ const pendingCallbacks = new Map<string, CallbackState>();
 const CALLBACK_TIMEOUT_MS = 30000; // 30 seconds
 const POLL_INTERVAL_MS = 100; // Check for callback file every 100ms
 const HELPER_APP_PATH = path.join(__dirname, "..", "helper-app", "UlyssesMCPHelper.app");
-
-// Actions that require callbacks to receive data
-const CALLBACK_ACTIONS = new Set([
-  "authorize",
-  "read-sheet",
-  "get-item",
-  "get-root-items",
-  "get-version"
-]);
 
 // Whitelist of allowed Ulysses API actions
 const ALLOWED_ACTIONS = new Set([
@@ -215,24 +208,13 @@ async function ensureHelperAppRunning(): Promise<void> {
     
     // Check if compiled app exists
     if (fs.existsSync(HELPER_APP_PATH)) {
-      spawn('open', ['-a', HELPER_APP_PATH], {
+      spawn('open', ['-g', HELPER_APP_PATH], {
         detached: true,
         stdio: 'ignore'
       }).unref();
     } else {
-      // Fall back to running the Swift file directly (for development)
-      const swiftPath = path.join(__dirname, "..", "helper-app", "UlyssesMCPHelper.swift");
-      if (fs.existsSync(swiftPath)) {
-        console.error('Compiled app not found, running Swift file directly...');
-        spawn('swift', [swiftPath], {
-          detached: true,
-          stdio: 'ignore'
-        }).unref();
-      } else {
-        throw new Error(`Helper app not found at ${HELPER_APP_PATH} or ${swiftPath}`);
-      }
+      throw Error("Run npm run build-helper first");
     }
-    
     // Wait for helper app to start and create PID file
     let attempts = 0;
     while (attempts < 50) { // 5 seconds max
@@ -275,7 +257,7 @@ async function waitForCallback(callbackId: string): Promise<any> {
       }
       reject(new McpError(
         ErrorCode.InternalError,
-        `Callback timeout for action: ${callbackId.split('-')[0]}. The helper app may not be running or Ulysses may not have responded.\n\nTroubleshooting:\n1. Ensure Ulysses is installed and running\n2. Ensure the helper app is running (check /tmp/ulysses-mcp-helper.pid)\n3. Check that Ulysses has permission to access x-callback-url\n4. Try running: npm run build-helper to rebuild the helper app`
+        `Callback timeout for action: ${callbackId.split('-')[0]}. The helper app may not be running or Ulysses may not have responded.\n\nTroubleshooting:\n1. Ensure Ulysses is installed and running\n2. Ensure the editorial helper app is running\n3. Check that Ulysses has permission to access x-callback-url\n4. Try running: npm run build-helper to rebuild the helper app`
       ));
     }, CALLBACK_TIMEOUT_MS);
     
@@ -322,76 +304,44 @@ async function waitForCallback(callbackId: string): Promise<any> {
   });
 }
 
-/**
- * Executes a Ulysses x-callback-url command
- * Uses execFile to prevent command injection vulnerabilities
- * For callback actions, waits for Ulysses to respond with data
- */
-async function executeUlyssesCommand(
-  action: string,
-  params: Record<string, string> = {}
-): Promise<string> {
-  // Validate action against whitelist
-  if (!ALLOWED_ACTIONS.has(action)) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
-      `Invalid action: ${action}`
-    );
-  }
-  
-  // Check rate limit for destructive operations
+function nativeRequest(fields:Record<string,string>): Promise<void> {
+  return new Promise((resolve,reject)=>{
+    const child=spawn(path.join(HELPER_APP_PATH,"Contents/MacOS/UlyssesMCPHelper"),["--request"],
+      {stdio:["pipe","ignore","ignore"],timeout:60000});
+    child.once("error",()=>reject(Error("Build the Swift helper first")));
+    child.stdin.on("error",()=>reject(Error("Native request interrupted")));
+    child.once("close",code=>{
+      if(code===0) return resolve();
+      reject(Error(code===3?"Keychain unavailable. Run ulysses_authorize.":
+        code===4?"Edit cancelled or Ulysses editor not accessible.":"Native request failed"));
+    });
+    child.stdin.end(JSON.stringify(fields));
+  });
+}
+
+async function executeUlyssesCommand(action:string,params:Record<string,string>={}):Promise<string>{
+  if(!ALLOWED_ACTIONS.has(action))throw Error("Unsupported action");
   checkRateLimit(action);
-  
-  const needsCallback = CALLBACK_ACTIONS.has(action);
-  let url: string;
-  let callbackPromise: Promise<any> | null = null;
-  
-  if (needsCallback) {
-    // Ensure helper app is running
-    await ensureHelperAppRunning();
-    
-    // Create callback and wait for response via file-based IPC
-    const callbackId = `${action}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    callbackPromise = waitForCallback(callbackId);
-    
-    const successUrl = encodeParam(`ulysses-mcp-callback://x-success?callbackId=${callbackId}`);
-    const errorUrl = encodeParam(`ulysses-mcp-callback://x-error?callbackId=${callbackId}`);
-    
-    const paramString = Object.entries(params)
-      .map(([key, value]) => `${key}=${encodeParam(value)}`)
-      .join("&");
-    
-    url = `ulysses://x-callback-url/${action}?x-success=${successUrl}&x-error=${errorUrl}${paramString ? `&${paramString}` : ""}`;
-  } else {
-    // No callback needed for this action
-    const paramString = Object.entries(params)
-      .map(([key, value]) => `${key}=${encodeParam(value)}`)
-      .join("&");
-    
-    url = `ulysses://x-callback-url/${action}${paramString ? `?${paramString}` : ""}`;
+  await ensureHelperAppRunning();
+  const id=action+"-"+randomBytes(24).toString("hex");
+  const marker=path.join(path.dirname(secureTempManager.getHelperPidPath()),"pending-"+id);
+  const background=!action.startsWith("open")&&action!=="authorize";
+  const authenticated=DESTRUCTIVE_ACTIONS.has(action)||["read-sheet","get-item","get-root-items"].includes(action);
+  const fields: Record<string,string>={...params};
+  if(background)fields["silent-mode"]="YES";
+  for(const kind of ["success","error","cancel"]){
+    fields["x-"+kind]="ulysses-editorial-callback://x-"+kind+"?callbackId="+id;
   }
-  
+  const query=Object.entries(fields).map(([k,v])=>k+"="+encodeParam(v)).join("&");
+  fs.writeFileSync(marker,"",{flag:"wx",mode:0o600});
   try {
-    // Use execFile instead of exec to prevent shell injection
-    await execFileAsync('open', [url]);
-    
-    if (callbackPromise) {
-      // Wait for callback and format the response
-      const result = await callbackPromise;
-      return JSON.stringify(result, null, 2);
-    } else {
-      return `Successfully executed ${action}`;
-    }
-  } catch (error) {
-    if (error instanceof McpError) {
-      throw error;
-    }
-    // Sanitize error messages to avoid exposing sensitive information
-    throw new McpError(
-      ErrorCode.InternalError,
-      `MCP error -32603: ${error instanceof Error ? error.message : String(error)}`
-    );
-  }
+    await nativeRequest({url:"ulysses://x-callback-url/"+action+"?"+query,
+      authenticated:authenticated?"yes":"no",background:background?"yes":"no"});
+    const result=await waitForCallback(id);
+    if(action==="authorize")return JSON.stringify({authorized:result.authorized==="YES"});
+    delete result["access-token"];
+    return JSON.stringify(result);
+  } finally { fs.rmSync(marker,{force:true}); }
 }
 
 /**
@@ -415,6 +365,7 @@ const server = new Server(
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
     tools: [
+      ...editorialTools,
       {
         name: "ulysses_new_sheet",
         description: "Create a new sheet in Ulysses with the specified text content. Optionally specify a group, format (markdown/text/html), position, and whether it should be a material sheet.",
@@ -613,7 +564,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "ulysses_authorize",
-        description: "Request authorization to access the Ulysses library. Required for reading content and destructive operations. Returns an access token to be used with other commands.",
+        description: "Request authorization to access the Ulysses library. Required for reading content and destructive operations. Stores authorization in macOS Keychain. No token is returned.",
         inputSchema: {
           type: "object",
           properties: {
@@ -640,12 +591,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: ["YES", "NO"],
               description: "Optional. Whether to include the full text content. Defaults to NO."
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "access_token"]
+          required: ["id"]
         }
       },
       {
@@ -663,12 +610,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: ["YES", "NO"],
               description: "Optional. For groups, whether to include all sub-groups recursively. Defaults to YES."
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "access_token"]
+          required: ["id"]
         }
       },
       {
@@ -682,12 +625,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: ["YES", "NO"],
               description: "Optional. Whether to get a deep listing of the entire library. Defaults to YES."
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["access_token"]
+          required: []
         }
       },
       {
@@ -708,12 +647,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "Optional. Position in the target group (0 for first position)"
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "access_token"]
+          required: ["id"]
         }
       },
       {
@@ -748,12 +683,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "The identifier of the item to trash"
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "access_token"]
+          required: ["id"]
         }
       },
       {
@@ -770,12 +701,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "New title for the group"
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["group", "title", "access_token"]
+          required: ["group", "title"]
         }
       },
       {
@@ -797,12 +724,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: ["heading1", "heading2", "heading3", "heading4", "heading5", "heading6", "comment", "filename"],
               description: "Type of paragraph to use for the title"
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["sheet", "title", "type", "access_token"]
+          required: ["sheet", "title", "type"]
         }
       },
       {
@@ -819,12 +742,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "Comma-separated list of keywords to remove"
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "keywords", "access_token"]
+          required: ["id", "keywords"]
         }
       },
       {
@@ -850,12 +769,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: ["markdown", "text", "html"],
               description: "Optional. Format of the note text. Defaults to markdown."
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "index", "text", "access_token"]
+          required: ["id", "index", "text"]
         }
       },
       {
@@ -872,12 +787,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "Position of the note to remove (0 for first note, 1 for second, etc.)"
             },
-            access_token: {
-              type: "string",
-              description: "Required. Access token obtained from ulysses_authorize"
-            }
           },
-          required: ["id", "index", "access_token"]
+          required: ["id", "index"]
         }
       }
     ]
@@ -891,6 +802,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
   try {
+    if(editorialTools.some(t=>t.name===name)){
+      const value=await editorial(name,args??{},executeUlyssesCommand,
+        async (from,to)=>nativeRequest({from,to}));
+      return {content:[{type:"text",text:JSON.stringify(value)}]};
+    }
     switch (name) {
       case "ulysses_new_sheet": {
         const text = validateLength(validateRequired(args?.text, "text"), 1000000, "text");
@@ -1026,20 +942,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const params: Record<string, string> = { appname };
 
         const result = await executeUlyssesCommand("authorize", params);
-        return {
-          content: [{ 
-            type: "text", 
-            text: `${result}\n\n⚠️ SECURITY NOTE: Ulysses will ask you to authorize this app. Once authorized, you'll receive an access token that provides access to your Ulysses library. Keep this token secure and do not share it. The token will remain valid until you revoke it in Ulysses preferences.` 
-          }]
-        };
+        return {content:[{type:"text",text:result}]};
       }
 
       case "ulysses_read_sheet": {
         const id = validateRequired(args?.id, "id");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
-          "access-token": accessToken
         };
         if (args?.text) {
           params.text = validateEnum(String(args.text), ["YES", "NO"], "text") || "NO";
@@ -1053,10 +962,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "ulysses_get_item": {
         const id = validateRequired(args?.id, "id");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
-          "access-token": accessToken
         };
         if (args?.recursive) {
           params.recursive = validateEnum(String(args.recursive), ["YES", "NO"], "recursive") || "YES";
@@ -1069,9 +976,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "ulysses_get_root_items": {
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
-          "access-token": accessToken
         };
         if (args?.recursive) {
           params.recursive = validateEnum(String(args.recursive), ["YES", "NO"], "recursive") || "YES";
@@ -1085,10 +990,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "ulysses_move": {
         const id = validateRequired(args?.id, "id");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
-          "access-token": accessToken
         };
         if (args?.targetGroup) params.targetGroup = String(args.targetGroup);
         if (args?.index) params.index = String(args.index);
@@ -1114,10 +1017,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "ulysses_trash": {
         const id = validateRequired(args?.id, "id");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
-          "access-token": accessToken
         };
 
         const result = await executeUlyssesCommand("trash", params);
@@ -1129,11 +1030,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "ulysses_set_group_title": {
         const group = validateRequired(args?.group, "group");
         const title = validateLength(validateRequired(args?.title, "title"), 255, "title");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           group,
           title,
-          "access-token": accessToken
         };
 
         const result = await executeUlyssesCommand("set-group-title", params);
@@ -1150,12 +1049,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ["heading1", "heading2", "heading3", "heading4", "heading5", "heading6", "comment", "filename"],
           "type"
         ) || "heading1";
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           sheet,
           title,
           type,
-          "access-token": accessToken
         };
 
         const result = await executeUlyssesCommand("set-sheet-title", params);
@@ -1167,11 +1064,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "ulysses_remove_keywords": {
         const id = validateRequired(args?.id, "id");
         const keywords = validateLength(validateRequired(args?.keywords, "keywords"), 1000, "keywords");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
           keywords,
-          "access-token": accessToken
         };
 
         const result = await executeUlyssesCommand("remove-keywords", params);
@@ -1184,12 +1079,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const id = validateRequired(args?.id, "id");
         const index = validateRequired(args?.index, "index");
         const text = validateLength(validateRequired(args?.text, "text"), 100000, "text");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
           index,
           text,
-          "access-token": accessToken
         };
         if (args?.format) {
           params.format = validateEnum(String(args.format), ["markdown", "text", "html"], "format") || "markdown";
@@ -1204,11 +1097,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "ulysses_remove_note": {
         const id = validateRequired(args?.id, "id");
         const index = validateRequired(args?.index, "index");
-        const accessToken = validateRequired(args?.access_token, "access_token");
         const params: Record<string, string> = {
           id,
           index,
-          "access-token": accessToken
         };
 
         const result = await executeUlyssesCommand("remove-note", params);

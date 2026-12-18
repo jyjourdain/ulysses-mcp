@@ -8,7 +8,7 @@
  * - Atomic file operations
  */
 
-import { mkdirSync, existsSync, writeFileSync, readFileSync, unlinkSync, lstatSync, chmodSync } from 'fs';
+import { readdirSync, mkdirSync, existsSync, writeFileSync, readFileSync, unlinkSync, lstatSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
@@ -43,7 +43,7 @@ export class SecureTempFileManager {
    * Get the path for the helper PID file
    */
   getHelperPidPath(): string {
-    return join(this.tempDir, 'helper.pid');
+    return join(this.tempDir, 'editorial-helper.pid');
   }
 
   /**
@@ -184,7 +184,7 @@ export class SecureTempFileManager {
    */
   cleanup(): void {
     try {
-      const files = require('fs').readdirSync(this.tempDir);
+      const files = readdirSync(this.tempDir);
       const now = Date.now();
       const oneHourAgo = now - (60 * 60 * 1000);
 
@@ -205,7 +205,7 @@ export class SecureTempFileManager {
           // Delete if older than 1 hour
           if (stats.mtimeMs < oneHourAgo) {
             unlinkSync(filePath);
-            console.log(`Cleaned up old callback file: ${file}`);
+            console.error(`Cleaned up old callback file: ${file}`);
           }
         } catch (error) {
           // Ignore errors on individual files
